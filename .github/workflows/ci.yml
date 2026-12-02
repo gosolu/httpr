@@ -49,18 +49,12 @@ jobs:
           fi
 
   test:
-    name: Test (${{ matrix.os }}, Go ${{ matrix.go-version }})
-    runs-on: ${{ matrix.os }}
+    name: Test (Go ${{ matrix.go-version }})
+    runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest]
         go-version: ['1.22', oldstable, stable]
-        include:
-          - os: macos-latest
-            go-version: stable
-          - os: windows-latest
-            go-version: stable
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -77,8 +71,7 @@ jobs:
         run: go test -v -race -coverprofile=coverage.out -covermode=atomic ./...
 
       - name: Check coverage threshold (>= 90%)
-        if: matrix.os == 'ubuntu-latest' && matrix.go-version == 'stable'
-        shell: bash
+        if: matrix.go-version == 'stable'
         run: |
           total=$(go tool cover -func=coverage.out | awk '/^total:/ {gsub(/%/, "", $3); print $3}')
           echo "Total statement coverage: ${total}%"

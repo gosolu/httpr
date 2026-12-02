@@ -3,6 +3,8 @@
 A production-grade, zero-dependency Go HTTP client library with customizable automated retries, exponential backoff with jitter, rewindable request bodies, and seamless `http.RoundTripper` integration.
 
 [![Go Reference](https://pkg.go.dev/badge/github.com/gosolu/httpr.svg)](https://pkg.go.dev/github.com/gosolu/httpr)
+[![CI](https://github.com/gosolu/httpr/actions/workflows/ci.yml/badge.svg)](https://github.com/gosolu/httpr/actions/workflows/ci.yml)
+[![Release](https://github.com/gosolu/httpr/actions/workflows/release.yml/badge.svg)](https://github.com/gosolu/httpr/actions/workflows/release.yml)
 
 ---
 
