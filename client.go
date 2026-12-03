@@ -57,10 +57,11 @@ func NewClient(opts ...Option) *Client {
 		if baseTransport == nil {
 			baseTransport = defaultTransport()
 		}
-		options.HTTPClient.Transport = NewCircuitBreakerTransport(
+		options.HTTPClient.Transport = newCircuitBreakerTransport(
 			baseTransport,
 			options.CircuitBreaker,
 			options.CircuitBreakerClassifier,
+			options.CircuitBreakerSlowCallThreshold,
 		)
 	}
 
@@ -94,12 +95,16 @@ func (c *Client) Do(ctx context.Context, req *http.Request) (*http.Response, err
 		return nil, err
 	}
 
-	// Prepare request body for rewindability
-	if err := prepareRequest(req, c.opts.MaxBodyBytes); err != nil {
-		return nil, err
+	maxRetries := c.opts.MaxRetries
+	retryIneligible := c.opts.IdempotentOnly && !IsReplaySafe(req)
+
+	// Prepare request body for rewindability only when retries are actually possible
+	if maxRetries > 0 && !retryIneligible {
+		if err := prepareRequest(req, c.opts.MaxBodyBytes); err != nil {
+			return nil, err
+		}
 	}
 
-	maxRetries := c.opts.MaxRetries
 	attempt := 0
 
 	for {
@@ -121,6 +126,12 @@ func (c *Client) Do(ctx context.Context, req *http.Request) (*http.Response, err
 		var cancel context.CancelFunc
 		if c.opts.PerAttemptTimeout > 0 {
 			attemptCtx, cancel = context.WithTimeout(ctx, c.opts.PerAttemptTimeout)
+		}
+
+		var meta *attemptMeta
+		if c.opts.CircuitBreakerEnabled {
+			meta = &attemptMeta{}
+			attemptCtx = withAttemptMeta(attemptCtx, meta)
 		}
 
 		var traceColl *traceCollector
@@ -146,6 +157,11 @@ func (c *Client) Do(ctx context.Context, req *http.Request) (*http.Response, err
 		if traceColl != nil {
 			traceInfo := traceColl.finish(resp, err)
 			c.opts.Trace(attemptReq, traceInfo)
+		}
+
+		// Do not retry non-idempotent requests under WithIdempotentOnly, or half-open probes.
+		if retryIneligible || (meta != nil && meta.isHalfOpenProbe) {
+			return resp, err
 		}
 
 		// Check retry policy

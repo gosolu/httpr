@@ -128,3 +128,50 @@ func ExampleWithTrace() {
 	fmt.Println("Trace hook configured")
 	// Output: Trace hook configured
 }
+
+func ExampleWithStateCircuitBreaker() {
+	client := httpr.NewClient(
+		httpr.WithMaxRetries(3),
+		httpr.WithStateCircuitBreaker(
+			httpr.WithFailureThreshold(5),
+			httpr.WithSuccessThreshold(2),
+			httpr.WithOpenTimeout(30*time.Second),
+		),
+		httpr.WithCircuitBreakerSlowCallThreshold(10*time.Second),
+	)
+
+	_ = client
+	fmt.Println("State circuit breaker configured")
+	// Output: State circuit breaker configured
+}
+
+func ExampleWithIdempotentOnly() {
+	// Only retry RFC 9110 idempotent methods (GET, HEAD, OPTIONS, TRACE, PUT, DELETE)
+	// or requests carrying a valid Idempotency-Key header.
+	client := httpr.NewClient(
+		httpr.WithMaxRetries(3),
+		httpr.WithIdempotentOnly(),
+	)
+
+	_ = client
+	fmt.Println("Idempotent-only retry configured")
+	// Output: Idempotent-only retry configured
+}
+
+func ExampleClassifyStatusCodes() {
+	// Opt into counting 429 Too Many Requests alongside default 5xx and transport errors.
+	classifier := httpr.CombineClassifiers(
+		httpr.DefaultCircuitBreakerClassifier,
+		httpr.ClassifyStatusCodes(http.StatusTooManyRequests),
+	)
+
+	client := httpr.NewClient(
+		httpr.WithCircuitBreaker(
+			httpr.WithFailureClassifier(classifier),
+		),
+	)
+
+	_ = client
+	fmt.Println("Custom status classifier configured")
+	// Output: Custom status classifier configured
+}

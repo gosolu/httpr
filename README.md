@@ -19,14 +19,14 @@ A production-grade, zero-dependency Go HTTP client library with customizable aut
   - Jitter support: `FullJitter`, `EqualJitter`, and `NoJitter` (mitigates the *thundering herd* problem)
   - Linear and Constant backoff strategies
   - Automatic `Retry-After` header parsing (both seconds and HTTP RFC1123 dates)
-- **Built-in SRE Circuit Breaker**:
-  - Google SRE client-side adaptive throttling algorithm (adapted from `go-kratos/aegis/circuitbreaker`).
-  - Zero external dependencies.
-  - Automatically wraps the client's internal transport via `httpr.WithCircuitBreaker(...)`.
-  - Automatically halts retries when the breaker throttles requests (`ErrCircuitOpen`).
-  - Configurable success ratios, minimum request thresholds, rolling window durations, and custom failure classifiers.
+- **Built-in Circuit Breakers (SRE & State-Machine)**:
+  - Google SRE client-side adaptive throttling (`WithCircuitBreaker`, adapted from `go-kratos/aegis/circuitbreaker`) and a classic 3-state consecutive-failure breaker (`WithStateCircuitBreaker`, `Closed`/`Open`/`HalfOpen` with single non-retried recovery probes).
+  - Zero external dependencies; automatically wraps the client's internal transport and halts retries on `ErrCircuitOpen`.
+  - Ignores client cancellations (`context.Canceled`) while counting timeouts (`context.DeadlineExceeded`) and optional slow responses (`WithSlowCallThreshold` / `WithCircuitBreakerSlowCallThreshold`) as failures.
+  - Configurable failure classifiers (`ClassifyStatusCodes`, `CombineClassifiers`, `WithFailureStatusCodes`, `WithCircuitBreakerFailureStatusCodes`) so status codes like `429` can be opted in cleanly.
 - **Extensible Retry Policies**:
-  - Default policy: retries transient network errors, timeouts, connection refused/reset, and HTTP 408, 429, 500, 502, 503, 504.
+  - Default policy: retries transient network errors, timeouts, connection refused/reset, and HTTP 408, 429, 500, 502, 503, 504, 522, 524.
+  - Opt-in replay-safe retry gating (`WithIdempotentOnly`): restricts retries to RFC 9110 idempotent methods (`GET`, `HEAD`, `OPTIONS`, `TRACE`, `PUT`, `DELETE`) or requests carrying a valid `Idempotency-Key` header.
   - Safe: avoids retrying non-idempotent 4xx client errors (400, 401, 403, 404, etc.) or 501 Not Implemented.
   - Custom predicate support: customize via `WithRetryPolicy` or inline `WithCheckRetry`.
 - **Safe Request Body Rewinding**:
@@ -245,6 +245,7 @@ client := httpr.NewClient(
 ### Convenience Policy Builders
 
 - `httpr.WithRetryStatusCodes(http.StatusBadGateway, http.StatusServiceUnavailable)`
+- `httpr.WithIdempotentOnly()`: Retries only RFC 9110 idempotent methods (`GET`, `HEAD`, `OPTIONS`, `TRACE`, `PUT`, `DELETE`) or requests carrying a valid visible-ASCII `Idempotency-Key` header (≤ 255 bytes).
 - `httpr.RetryOnStatusCodes(...)`
 - `httpr.RetryOnNetworkErrors()`
 - `httpr.CombinePolicies(p1, p2)`: Combines policies with OR logic.
@@ -252,22 +253,40 @@ client := httpr.NewClient(
 
 ---
 
-## Circuit Breaker (Google SRE Adaptive Throttling)
+## Circuit Breakers (SRE & State-Machine)
 
-`httpr` includes a built-in, zero-dependency circuit breaker based on the **Google SRE client-side adaptive throttling** algorithm (adapted from [`go-kratos/aegis/circuitbreaker`](https://github.com/go-kratos/aegis/tree/main/circuitbreaker)).
+`httpr` includes two zero-dependency circuit breakers:
 
-When enabled, `httpr` automatically wraps the client's internal transport with the circuit breaker. If failures exceed acceptable thresholds, the breaker begins dropping requests with `httpr.ErrCircuitOpen`. The retry engine detects this and **halts immediately**, preventing retry storms.
+1. **Google SRE Adaptive Throttling (`WithCircuitBreaker`)** — probabilistic load shedding over a sliding window (adapted from [`go-kratos/aegis/circuitbreaker`](https://github.com/go-kratos/aegis/tree/main/circuitbreaker)), ideal for high-RPS services.
+2. **3-State Consecutive-Failure Breaker (`WithStateCircuitBreaker`)** — classic `Closed` → `Open` → `HalfOpen` state machine with single-probe recovery (probes run without retries), ideal for low-to-medium RPS upstreams.
+
+When enabled, `httpr` automatically wraps the client's internal transport with the circuit breaker. If failures exceed thresholds, the breaker rejects requests with `httpr.ErrCircuitOpen` and the retry engine **halts immediately**. Client cancellations (`context.Canceled`) are ignored so caller disconnects do not trip the breaker, while timeouts (`context.DeadlineExceeded`) count as failures.
 
 ```go
+// Option A: SRE adaptive throttling circuit breaker
 client := httpr.NewClient(
     httpr.WithMaxRetries(3),
-    // Enable the built-in SRE circuit breaker
     httpr.WithCircuitBreaker(
-        httpr.WithSuccessRatio(0.6),      // K = 1 / 0.6 ≈ 1.67 (default 0.6)
-        httpr.WithMinRequests(20),       // Threshold before throttling begins (default 20)
-        httpr.WithWindow(5*time.Second), // Rolling window size (default 5s)
-        httpr.WithBuckets(10),           // Number of sliding buckets (default 10)
+        httpr.WithSuccessRatio(0.6),                // K = 1 / 0.6 ≈ 1.67 (default 0.6)
+        httpr.WithMinRequests(20),                  // Threshold before throttling begins (default 20)
+        httpr.WithWindow(5*time.Second),            // Rolling window size (default 5s)
+        httpr.WithBuckets(10),                      // Number of sliding buckets (default 10)
+        httpr.WithSlowCallThreshold(5*time.Second), // Count slow responses as failures (optional)
     ),
+)
+
+// Option B: 3-state consecutive-failure circuit breaker
+stateClient := httpr.NewClient(
+    httpr.WithMaxRetries(3),
+    httpr.WithStateCircuitBreaker(
+        httpr.WithFailureThreshold(5),    // Consecutive failures to open (default 5)
+        httpr.WithSuccessThreshold(2),    // Consecutive probe successes to close (default 2)
+        httpr.WithOpenTimeout(30*time.Second),
+        httpr.WithOnStateChange(func(from, to httpr.CircuitState) {
+            log.Printf("circuit breaker: %s -> %s", from, to)
+        }),
+    ),
+    httpr.WithCircuitBreakerSlowCallThreshold(10*time.Second),
 )
 
 // When circuit is open, requests fail fast with httpr.ErrCircuitOpen:
@@ -277,20 +296,19 @@ if errors.Is(err, httpr.ErrCircuitOpen) {
 }
 ```
 
-### Custom Failure Classifier
+### Custom Failure Classifier & Optional Status Codes (e.g. `429`)
 
-By default, network errors and HTTP `5xx` responses are counted as failures, while `2xx`, `3xx`, and `4xx` responses are counted as successes. You can customize this behavior:
+By default, non-canceled transport errors and HTTP `5xx` responses are counted as failures, while `2xx`, `3xx`, and `4xx` responses are counted as successes. Use `ClassifyStatusCodes`, `CombineClassifiers`, or `WithCircuitBreakerFailureStatusCodes` to customize failure status codes (such as opting into `429 Too Many Requests`):
 
 ```go
 client := httpr.NewClient(
     httpr.WithCircuitBreaker(
-        httpr.WithFailureClassifier(func(resp *http.Response, err error) bool {
-            // Also treat 429 Too Many Requests as circuit breaker failures
-            if resp != nil && resp.StatusCode == http.StatusTooManyRequests {
-                return true
-            }
-            return httpr.DefaultCircuitBreakerClassifier(resp, err)
-        }),
+        httpr.WithFailureClassifier(
+            httpr.CombineClassifiers(
+                httpr.DefaultCircuitBreakerClassifier,
+                httpr.ClassifyStatusCodes(http.StatusTooManyRequests),
+            ),
+        ),
     ),
 )
 ```
@@ -391,7 +409,8 @@ client := httpr.NewClient(
 | `WithRetryAfterHeader(bool)` | `true` | Whether to honor `Retry-After` response headers. |
 | `WithRetryPolicy(RetryPolicy)` | `DefaultRetryPolicy` | Predicate determining whether to retry an attempt. |
 | `WithCheckRetry(...)` | - | Inline alias for `WithRetryPolicy`. |
-| `WithRetryStatusCodes(...)` | `408, 429, 500, 502, 503, 504` | Retry on specific HTTP status codes and network errors. |
+| `WithRetryStatusCodes(...)` | `408, 429, 500, 502, 503, 504, 522, 524` | Retry on specific HTTP status codes and network errors. |
+| `WithIdempotentOnly()` | Disabled | Restrict retries to RFC 9110 idempotent methods or valid `Idempotency-Key` requests. |
 | `WithPerAttemptTimeout(duration)` | `0` (none) | Per-attempt timeout without affecting overall context. |
 | `WithMaxBodyBytes(int64)` | `10MB` | Maximum request body buffer for rewindability. |
 | `WithTransport(RoundTripper)` | Tuned `*http.Transport` | Custom underlying HTTP transport. |
@@ -399,8 +418,11 @@ client := httpr.NewClient(
 | `WithOnRetry(OnRetryHook)` | `nil` | Hook called before sleeping and executing a retry. |
 | `WithTrace(TraceHook)` | `nil` | Hook called after each attempt with automated `httptrace` timing, response info, and connection stats. |
 | `WithCircuitBreaker(...)` | Disabled | Enable built-in SRE circuit breaker, auto-wrapping transport. |
+| `WithStateCircuitBreaker(...)` | Disabled | Enable built-in 3-state consecutive-failure circuit breaker (`Closed`/`Open`/`HalfOpen`). |
 | `WithCustomCircuitBreaker(...)` | Disabled | Enable custom `CircuitBreaker` implementation. |
-| `WithCircuitBreakerClassifier(...)`| Default | Custom success/failure classification for circuit breaker. |
+| `WithCircuitBreakerClassifier(...)` | Default | Custom success/failure classification for circuit breaker. |
+| `WithCircuitBreakerFailureStatusCodes(...)` | `5xx` | Configure specific HTTP status codes counted as circuit breaker failures. |
+| `WithCircuitBreakerSlowCallThreshold(duration)` | `0` (none) | Count responses slower than duration as circuit breaker failures. |
 
 ---
 

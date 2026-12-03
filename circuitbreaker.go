@@ -1,6 +1,7 @@
 package httpr
 
 import (
+	"context"
 	"errors"
 	"math"
 	"math/rand/v2"
@@ -23,15 +24,42 @@ type CircuitBreaker interface {
 	MarkFailed()
 }
 
+// probeAwareBreaker is optionally implemented by circuit breakers that distinguish
+// half-open probe attempts and need their probe slot released if a probe is canceled.
+type probeAwareBreaker interface {
+	allowWithProbe() (isProbe bool, err error)
+	releaseProbe()
+}
+
+type attemptMetaKey struct{}
+
+type attemptMeta struct {
+	isHalfOpenProbe bool
+}
+
+func withAttemptMeta(ctx context.Context, meta *attemptMeta) context.Context {
+	return context.WithValue(ctx, attemptMetaKey{}, meta)
+}
+
+func markHalfOpenProbe(ctx context.Context) {
+	if ctx == nil {
+		return
+	}
+	if meta, ok := ctx.Value(attemptMetaKey{}).(*attemptMeta); ok && meta != nil {
+		meta.isHalfOpenProbe = true
+	}
+}
+
 // CircuitBreakerClassifier determines whether an attempt's response or error should be counted
 // as a circuit breaker failure.
 type CircuitBreakerClassifier func(resp *http.Response, err error) bool
 
-// DefaultCircuitBreakerClassifier counts network errors and HTTP 5xx responses as failures.
+// DefaultCircuitBreakerClassifier counts transport errors (excluding context.Canceled and
+// ErrCircuitOpen) and HTTP 5xx responses as failures.
 // Successful responses (2xx, 3xx) and standard client errors (4xx) are treated as successes.
 func DefaultCircuitBreakerClassifier(resp *http.Response, err error) bool {
 	if err != nil {
-		if errors.Is(err, ErrCircuitOpen) {
+		if errors.Is(err, ErrCircuitOpen) || errors.Is(err, context.Canceled) {
 			return false
 		}
 		return true
@@ -40,6 +68,43 @@ func DefaultCircuitBreakerClassifier(resp *http.Response, err error) bool {
 		return true
 	}
 	return false
+}
+
+// ClassifyStatusCodes returns a CircuitBreakerClassifier that treats non-canceled
+// transport errors (excluding ErrCircuitOpen) and any of the specified HTTP status
+// codes as failures.
+func ClassifyStatusCodes(statusCodes ...int) CircuitBreakerClassifier {
+	codeSet := make(map[int]struct{}, len(statusCodes))
+	for _, sc := range statusCodes {
+		codeSet[sc] = struct{}{}
+	}
+
+	return func(resp *http.Response, err error) bool {
+		if err != nil {
+			if errors.Is(err, ErrCircuitOpen) || errors.Is(err, context.Canceled) {
+				return false
+			}
+			return true
+		}
+		if resp != nil {
+			_, ok := codeSet[resp.StatusCode]
+			return ok
+		}
+		return false
+	}
+}
+
+// CombineClassifiers combines multiple CircuitBreakerClassifiers using OR logic.
+// If any classifier returns true, the attempt is treated as a failure.
+func CombineClassifiers(classifiers ...CircuitBreakerClassifier) CircuitBreakerClassifier {
+	return func(resp *http.Response, err error) bool {
+		for _, fn := range classifiers {
+			if fn != nil && fn(resp, err) {
+				return true
+			}
+		}
+		return false
+	}
 }
 
 // CircuitBreakerConfig holds configuration parameters for the SRE circuit breaker.
@@ -61,8 +126,15 @@ type CircuitBreakerConfig struct {
 	// Default is 10.
 	Buckets int
 
+	// SlowCallThreshold marks responses taking longer than this duration as failures
+	// while still returning the response to the caller. Zero disables slow-call detection.
+	SlowCallThreshold time.Duration
+
 	// Classifier determines if an attempt is considered a failure.
 	Classifier CircuitBreakerClassifier
+
+	classifierSet        bool
+	slowCallThresholdSet bool
 }
 
 // CircuitBreakerOption configures a CircuitBreakerConfig.
@@ -109,6 +181,28 @@ func WithFailureClassifier(fn CircuitBreakerClassifier) CircuitBreakerOption {
 	return func(c *CircuitBreakerConfig) {
 		if fn != nil {
 			c.Classifier = fn
+			c.classifierSet = true
+		}
+	}
+}
+
+// WithFailureStatusCodes configures the circuit breaker to count non-canceled transport
+// errors and the specified HTTP status codes as failures.
+func WithFailureStatusCodes(statusCodes ...int) CircuitBreakerOption {
+	return func(c *CircuitBreakerConfig) {
+		c.Classifier = ClassifyStatusCodes(statusCodes...)
+		c.classifierSet = true
+	}
+}
+
+// WithSlowCallThreshold configures a latency threshold above which responses are counted
+// as circuit breaker failures while still being returned to the caller.
+// Passing 0 disables slow-call detection; negative durations are ignored.
+func WithSlowCallThreshold(d time.Duration) CircuitBreakerOption {
+	return func(c *CircuitBreakerConfig) {
+		if d >= 0 {
+			c.SlowCallThreshold = d
+			c.slowCallThresholdSet = true
 		}
 	}
 }

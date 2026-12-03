@@ -29,6 +29,8 @@ func TestDefaultRetryPolicy_StatusCodes(t *testing.T) {
 		{code: http.StatusBadGateway, wantRetry: true},          // 502
 		{code: http.StatusServiceUnavailable, wantRetry: true},  // 503
 		{code: http.StatusGatewayTimeout, wantRetry: true},      // 504
+		{code: 522, wantRetry: true},                            // Cloudflare Connection Timed Out
+		{code: 524, wantRetry: true},                            // Cloudflare A Timeout Occurred
 	}
 
 	for _, tt := range tests {
@@ -131,5 +133,86 @@ func TestNeverRetry(t *testing.T) {
 	retry, err := policy(ctx, &http.Response{StatusCode: http.StatusInternalServerError}, nil)
 	if retry || err != nil {
 		t.Errorf("NeverRetry returned retry=%v, err=%v", retry, err)
+	}
+}
+
+func TestRetryOnNetworkErrors_CircuitOpen(t *testing.T) {
+	policy := RetryOnNetworkErrors()
+	retry, err := policy(context.Background(), nil, ErrCircuitOpen)
+	if retry || !errors.Is(err, ErrCircuitOpen) {
+		t.Errorf("expected (false, ErrCircuitOpen), got (%v, %v)", retry, err)
+	}
+}
+
+func TestIsValidIdempotencyKey(t *testing.T) {
+	maxKey := make([]byte, 255)
+	for i := range maxKey {
+		maxKey[i] = 'a'
+	}
+	tooLongKey := append(append([]byte{}, maxKey...), 'b')
+
+	tests := []struct {
+		name string
+		key  string
+		want bool
+	}{
+		{name: "empty", key: "", want: false},
+		{name: "uuid", key: "550e8400-e29b-41d4-a716-446655440000", want: true},
+		{name: "printable bounds", key: "!~", want: true},
+		{name: "max length 255", key: string(maxKey), want: true},
+		{name: "too long 256", key: string(tooLongKey), want: false},
+		{name: "contains space", key: "key with space", want: false},
+		{name: "contains control char", key: "key\r\n", want: false},
+		{name: "contains DEL", key: "key\x7f", want: false},
+		{name: "non-ASCII", key: "key-π", want: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := IsValidIdempotencyKey(tt.key); got != tt.want {
+				t.Errorf("IsValidIdempotencyKey(%q) = %v, want %v", tt.key, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestIsReplaySafe(t *testing.T) {
+	if IsReplaySafe(nil) {
+		t.Errorf("expected nil request not replay-safe")
+	}
+
+	tests := []struct {
+		name   string
+		method string
+		key    string
+		want   bool
+	}{
+		{name: "empty method defaults to GET", method: "", want: true},
+		{name: "GET", method: http.MethodGet, want: true},
+		{name: "HEAD", method: http.MethodHead, want: true},
+		{name: "OPTIONS", method: http.MethodOptions, want: true},
+		{name: "TRACE", method: http.MethodTrace, want: true},
+		{name: "PUT", method: http.MethodPut, want: true},
+		{name: "DELETE", method: http.MethodDelete, want: true},
+		{name: "POST without key", method: http.MethodPost, want: false},
+		{name: "POST with valid key", method: http.MethodPost, key: "req-123", want: true},
+		{name: "POST with invalid key", method: http.MethodPost, key: "bad key", want: false},
+		{name: "PATCH without key", method: http.MethodPatch, want: false},
+		{name: "PATCH with valid key", method: http.MethodPatch, key: "patch-1", want: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req := &http.Request{
+				Method: tt.method,
+				Header: make(http.Header),
+			}
+			if tt.key != "" {
+				req.Header.Set("Idempotency-Key", tt.key)
+			}
+			if got := IsReplaySafe(req); got != tt.want {
+				t.Errorf("IsReplaySafe(%s, key=%q) = %v, want %v", tt.method, tt.key, got, tt.want)
+			}
+		})
 	}
 }

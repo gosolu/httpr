@@ -49,6 +49,14 @@ type Options struct {
 
 	// CircuitBreakerClassifier classifies attempt outcomes as success or failure for the circuit breaker.
 	CircuitBreakerClassifier CircuitBreakerClassifier
+
+	// CircuitBreakerSlowCallThreshold counts attempts slower than this duration as circuit breaker
+	// failures while still returning the response to the caller. Zero disables slow-call detection.
+	CircuitBreakerSlowCallThreshold time.Duration
+
+	// IdempotentOnly restricts automatic retries to replay-safe requests (RFC 9110 idempotent
+	// methods or requests carrying a valid Idempotency-Key header).
+	IdempotentOnly bool
 }
 
 // Option configures an Options struct.
@@ -218,6 +226,14 @@ func WithOnRetry(hook OnRetryHook) Option {
 	}
 }
 
+// WithIdempotentOnly restricts automatic retries to replay-safe requests
+// (RFC 9110 idempotent methods or requests carrying a valid Idempotency-Key header).
+func WithIdempotentOnly() Option {
+	return func(o *Options) {
+		o.IdempotentOnly = true
+	}
+}
+
 // WithCircuitBreaker enables the built-in SRE circuit breaker, automatically wrapping
 // the client's internal HTTP transport.
 func WithCircuitBreaker(opts ...CircuitBreakerOption) Option {
@@ -231,22 +247,44 @@ func WithCircuitBreaker(opts ...CircuitBreakerOption) Option {
 	return func(o *Options) {
 		o.CircuitBreakerEnabled = true
 		o.CircuitBreaker = breaker
-		o.CircuitBreakerClassifier = cfg.Classifier
+		if cfg.classifierSet || o.CircuitBreakerClassifier == nil {
+			o.CircuitBreakerClassifier = cfg.Classifier
+		}
+		if cfg.slowCallThresholdSet {
+			o.CircuitBreakerSlowCallThreshold = cfg.SlowCallThreshold
+		}
+	}
+}
+
+// WithStateCircuitBreaker enables the built-in 3-state consecutive-failure circuit breaker,
+// automatically wrapping the client's internal HTTP transport.
+func WithStateCircuitBreaker(opts ...StateBreakerOption) Option {
+	breaker := NewStateBreaker(opts...)
+	return func(o *Options) {
+		o.CircuitBreakerEnabled = true
+		o.CircuitBreaker = breaker
+		if o.CircuitBreakerClassifier == nil {
+			o.CircuitBreakerClassifier = DefaultCircuitBreakerClassifier
+		}
 	}
 }
 
 // WithCustomCircuitBreaker enables a custom CircuitBreaker implementation, automatically
 // wrapping the client's internal HTTP transport.
 func WithCustomCircuitBreaker(cb CircuitBreaker, classifier ...CircuitBreakerClassifier) Option {
-	var c CircuitBreakerClassifier = DefaultCircuitBreakerClassifier
+	var customClassifier CircuitBreakerClassifier
 	if len(classifier) > 0 && classifier[0] != nil {
-		c = classifier[0]
+		customClassifier = classifier[0]
 	}
 	return func(o *Options) {
 		if cb != nil {
 			o.CircuitBreakerEnabled = true
 			o.CircuitBreaker = cb
-			o.CircuitBreakerClassifier = c
+			if customClassifier != nil {
+				o.CircuitBreakerClassifier = customClassifier
+			} else if o.CircuitBreakerClassifier == nil {
+				o.CircuitBreakerClassifier = DefaultCircuitBreakerClassifier
+			}
 		}
 	}
 }
@@ -256,6 +294,25 @@ func WithCircuitBreakerClassifier(fn CircuitBreakerClassifier) Option {
 	return func(o *Options) {
 		if fn != nil {
 			o.CircuitBreakerClassifier = fn
+		}
+	}
+}
+
+// WithCircuitBreakerFailureStatusCodes configures the circuit breaker to count
+// non-canceled transport errors and the specified HTTP status codes as failures.
+func WithCircuitBreakerFailureStatusCodes(statusCodes ...int) Option {
+	return func(o *Options) {
+		o.CircuitBreakerClassifier = ClassifyStatusCodes(statusCodes...)
+	}
+}
+
+// WithCircuitBreakerSlowCallThreshold configures a latency threshold above which
+// responses are counted as circuit breaker failures while still being returned to the caller.
+// Passing 0 disables slow-call detection; negative durations are ignored.
+func WithCircuitBreakerSlowCallThreshold(d time.Duration) Option {
+	return func(o *Options) {
+		if d >= 0 {
+			o.CircuitBreakerSlowCallThreshold = d
 		}
 	}
 }

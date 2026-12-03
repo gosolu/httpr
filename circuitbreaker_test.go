@@ -263,4 +263,215 @@ func TestDefaultCircuitBreakerClassifier(t *testing.T) {
 	if client.Options().CircuitBreakerClassifier == nil {
 		t.Errorf("expected classifier to be set")
 	}
+
+	// context.Canceled should not be counted as failure
+	if DefaultCircuitBreakerClassifier(nil, context.Canceled) {
+		t.Errorf("context.Canceled should not be counted as failure")
+	}
+
+	// context.DeadlineExceeded should be counted as failure
+	if !DefaultCircuitBreakerClassifier(nil, context.DeadlineExceeded) {
+		t.Errorf("context.DeadlineExceeded should be counted as failure")
+	}
+}
+
+func TestCircuitBreakerTransport_CancellationAndNestedOpenIgnored(t *testing.T) {
+	t.Run("ignores context.Canceled error", func(t *testing.T) {
+		cb := &mockBreaker{}
+		mock := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			return nil, context.Canceled
+		})
+
+		rt := NewCircuitBreakerTransport(mock, cb, nil)
+		req, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, "http://example.com", nil)
+		_, err := rt.RoundTrip(req)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+		if atomic.LoadInt32(&cb.failedCount) != 0 || atomic.LoadInt32(&cb.successCount) != 0 {
+			t.Errorf("expected canceled request to be ignored, got failed=%d success=%d", cb.failedCount, cb.successCount)
+		}
+	})
+
+	t.Run("ignores error when request context is canceled", func(t *testing.T) {
+		cb := &mockBreaker{}
+		mock := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			return nil, errors.New("stream closed")
+		})
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		rt := NewCircuitBreakerTransport(mock, cb, nil)
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "http://example.com", nil)
+		_, err := rt.RoundTrip(req)
+		if err == nil {
+			t.Fatalf("expected error")
+		}
+		if atomic.LoadInt32(&cb.failedCount) != 0 || atomic.LoadInt32(&cb.successCount) != 0 {
+			t.Errorf("expected canceled context error to be ignored, got failed=%d success=%d", cb.failedCount, cb.successCount)
+		}
+	})
+
+	t.Run("ignores nested ErrCircuitOpen", func(t *testing.T) {
+		cb := &mockBreaker{}
+		mock := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			return nil, ErrCircuitOpen
+		})
+
+		rt := NewCircuitBreakerTransport(mock, cb, nil)
+		req, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, "http://example.com", nil)
+		_, err := rt.RoundTrip(req)
+		if !errors.Is(err, ErrCircuitOpen) {
+			t.Fatalf("expected ErrCircuitOpen, got %v", err)
+		}
+		if atomic.LoadInt32(&cb.failedCount) != 0 || atomic.LoadInt32(&cb.successCount) != 0 {
+			t.Errorf("expected nested ErrCircuitOpen to be ignored, got failed=%d success=%d", cb.failedCount, cb.successCount)
+		}
+	})
+
+	t.Run("counts context.DeadlineExceeded as failure", func(t *testing.T) {
+		cb := &mockBreaker{}
+		mock := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			return nil, context.DeadlineExceeded
+		})
+
+		rt := NewCircuitBreakerTransport(mock, cb, nil)
+		req, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, "http://example.com", nil)
+		_, err := rt.RoundTrip(req)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected context.DeadlineExceeded, got %v", err)
+		}
+		if atomic.LoadInt32(&cb.failedCount) != 1 || atomic.LoadInt32(&cb.successCount) != 0 {
+			t.Errorf("expected deadline exceeded to count as failure, got failed=%d success=%d", cb.failedCount, cb.successCount)
+		}
+	})
+}
+
+func TestCircuitBreaker_SlowCallThreshold(t *testing.T) {
+	t.Run("slow 200 counts as failure while returning response", func(t *testing.T) {
+		cb := &mockBreaker{}
+		mock := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			time.Sleep(25 * time.Millisecond)
+			return stringResponse(http.StatusOK, "slow-ok"), nil
+		})
+
+		client := NewClient(
+			WithMaxRetries(0),
+			WithTransport(mock),
+			WithCustomCircuitBreaker(cb),
+			WithCircuitBreakerSlowCallThreshold(10*time.Millisecond),
+		)
+
+		resp, err := client.Get(context.Background(), "http://example.com/slow")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Errorf("expected 200 response returned to caller, got %d", resp.StatusCode)
+		}
+		if atomic.LoadInt32(&cb.failedCount) != 1 || atomic.LoadInt32(&cb.successCount) != 0 {
+			t.Errorf("expected slow call counted as failure, got failed=%d success=%d", cb.failedCount, cb.successCount)
+		}
+	})
+
+	t.Run("fast 200 counts as success with WithSlowCallThreshold", func(t *testing.T) {
+		mock := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			return stringResponse(http.StatusOK, "fast-ok"), nil
+		})
+
+		client := NewClient(
+			WithMaxRetries(0),
+			WithTransport(mock),
+			WithCircuitBreaker(WithSlowCallThreshold(100*time.Millisecond)),
+		)
+
+		if client.Options().CircuitBreakerSlowCallThreshold != 100*time.Millisecond {
+			t.Fatalf("expected slowCallThreshold 100ms, got %v", client.Options().CircuitBreakerSlowCallThreshold)
+		}
+
+		resp, err := client.Get(context.Background(), "http://example.com/fast")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		resp.Body.Close()
+	})
+
+	t.Run("negative slow call threshold ignored", func(t *testing.T) {
+		cfg := DefaultCircuitBreakerConfig()
+		WithSlowCallThreshold(-time.Second)(cfg)
+		if cfg.SlowCallThreshold != 0 {
+			t.Errorf("expected negative threshold ignored, got %v", cfg.SlowCallThreshold)
+		}
+
+		c := NewClient(
+			WithCircuitBreakerSlowCallThreshold(50*time.Millisecond),
+			WithCircuitBreakerSlowCallThreshold(-time.Second),
+		)
+		if c.Options().CircuitBreakerSlowCallThreshold != 50*time.Millisecond {
+			t.Errorf("expected negative top-level threshold ignored, got %v", c.Options().CircuitBreakerSlowCallThreshold)
+		}
+	})
+}
+
+func TestClassifyStatusCodesAndCombineClassifiers(t *testing.T) {
+	c429 := ClassifyStatusCodes(http.StatusTooManyRequests, http.StatusBadGateway)
+	if !c429(&http.Response{StatusCode: http.StatusTooManyRequests}, nil) {
+		t.Errorf("expected 429 classified as failure")
+	}
+	if !c429(&http.Response{StatusCode: http.StatusBadGateway}, nil) {
+		t.Errorf("expected 502 classified as failure")
+	}
+	if c429(&http.Response{StatusCode: http.StatusInternalServerError}, nil) {
+		t.Errorf("expected 500 not classified as failure by exact-code classifier")
+	}
+	if !c429(nil, errors.New("conn reset")) {
+		t.Errorf("expected transport error classified as failure")
+	}
+	if c429(nil, context.Canceled) {
+		t.Errorf("expected context.Canceled not classified as failure")
+	}
+	if c429(nil, ErrCircuitOpen) {
+		t.Errorf("expected ErrCircuitOpen not classified as failure")
+	}
+	if c429(nil, nil) {
+		t.Errorf("expected nil resp/err not classified as failure")
+	}
+
+	// Combine DefaultCircuitBreakerClassifier (5xx) + 429
+	combined := CombineClassifiers(nil, DefaultCircuitBreakerClassifier, ClassifyStatusCodes(http.StatusTooManyRequests))
+	if !combined(&http.Response{StatusCode: http.StatusTooManyRequests}, nil) {
+		t.Errorf("expected combined classifier to fail on 429")
+	}
+	if !combined(&http.Response{StatusCode: http.StatusInternalServerError}, nil) {
+		t.Errorf("expected combined classifier to fail on 500")
+	}
+	if combined(&http.Response{StatusCode: http.StatusNotFound}, nil) {
+		t.Errorf("expected combined classifier not to fail on 404")
+	}
+
+	// Order independence: classifier configured before WithCircuitBreaker / WithStateCircuitBreaker
+	c1 := NewClient(
+		WithCircuitBreakerFailureStatusCodes(http.StatusTooManyRequests),
+		WithCircuitBreaker(),
+	)
+	if !c1.Options().CircuitBreakerClassifier(&http.Response{StatusCode: http.StatusTooManyRequests}, nil) {
+		t.Errorf("expected classifier set before WithCircuitBreaker to be preserved")
+	}
+
+	c2 := NewClient(
+		WithCircuitBreaker(WithFailureStatusCodes(http.StatusTooManyRequests)),
+	)
+	if !c2.Options().CircuitBreakerClassifier(&http.Response{StatusCode: http.StatusTooManyRequests}, nil) {
+		t.Errorf("expected WithFailureStatusCodes inside WithCircuitBreaker to classify 429")
+	}
+
+	c3 := NewClient(
+		WithCircuitBreakerFailureStatusCodes(http.StatusTooManyRequests),
+		WithStateCircuitBreaker(),
+	)
+	if !c3.Options().CircuitBreakerClassifier(&http.Response{StatusCode: http.StatusTooManyRequests}, nil) {
+		t.Errorf("expected classifier set before WithStateCircuitBreaker to be preserved")
+	}
 }

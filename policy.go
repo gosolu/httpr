@@ -25,6 +25,8 @@ type RetryPolicy func(ctx context.Context, resp *http.Response, err error) (bool
 //   - HTTP 502 (Bad Gateway)
 //   - HTTP 503 (Service Unavailable)
 //   - HTTP 504 (Gateway Timeout)
+//   - HTTP 522 (Connection Timed Out)
+//   - HTTP 524 (A Timeout Occurred)
 //
 // It specifically does NOT retry on:
 //   - Request context cancellation or overall deadline exceeded
@@ -68,7 +70,9 @@ func IsTransientStatusCode(code int) bool {
 		http.StatusInternalServerError, // 500
 		http.StatusBadGateway,          // 502
 		http.StatusServiceUnavailable,  // 503
-		http.StatusGatewayTimeout:      // 504
+		http.StatusGatewayTimeout,      // 504
+		522,                            // Cloudflare Connection Timed Out
+		524:                            // Cloudflare A Timeout Occurred
 		return true
 	default:
 		return false
@@ -154,6 +158,9 @@ func RetryOnNetworkErrors() RetryPolicy {
 			return false, ctx.Err()
 		}
 		if err != nil {
+			if errors.Is(err, ErrCircuitOpen) {
+				return false, err
+			}
 			if errors.Is(err, context.Canceled) {
 				return false, nil
 			}
@@ -188,4 +195,42 @@ func NeverRetry() RetryPolicy {
 	return func(ctx context.Context, resp *http.Response, err error) (bool, error) {
 		return false, nil
 	}
+}
+
+// IsValidIdempotencyKey reports whether key is a non-empty visible ASCII string
+// (bytes 0x21..0x7E) of at most 255 bytes.
+func IsValidIdempotencyKey(key string) bool {
+	if len(key) == 0 || len(key) > 255 {
+		return false
+	}
+	for i := 0; i < len(key); i++ {
+		if key[i] < 0x21 || key[i] > 0x7E {
+			return false
+		}
+	}
+	return true
+}
+
+// IsReplaySafe reports whether req is safe to retry automatically.
+// It returns true for idempotent HTTP methods per RFC 9110 Section 9.2.2
+// (GET, HEAD, OPTIONS, TRACE, PUT, DELETE; empty method defaults to GET)
+// or any request carrying a valid Idempotency-Key header.
+func IsReplaySafe(req *http.Request) bool {
+	if req == nil {
+		return false
+	}
+	switch req.Method {
+	case "",
+		http.MethodGet,
+		http.MethodHead,
+		http.MethodOptions,
+		http.MethodTrace,
+		http.MethodPut,
+		http.MethodDelete:
+		return true
+	}
+	if req.Header != nil && IsValidIdempotencyKey(req.Header.Get("Idempotency-Key")) {
+		return true
+	}
+	return false
 }

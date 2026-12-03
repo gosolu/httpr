@@ -479,3 +479,162 @@ func TestClient_CustomPolicyFatalError(t *testing.T) {
 		t.Errorf("expected fatal error %v, got %v", customErr, err)
 	}
 }
+
+func TestClient_WithIdempotentOnly(t *testing.T) {
+	t.Run("does not retry POST without Idempotency-Key on 503", func(t *testing.T) {
+		var attempts int32
+		mock := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			atomic.AddInt32(&attempts, 1)
+			return stringResponse(http.StatusServiceUnavailable, "busy"), nil
+		})
+
+		client := NewClient(
+			WithMaxRetries(3),
+			WithIdempotentOnly(),
+			WithTransport(mock),
+			WithBackoff(NewConstantBackoff(time.Millisecond)),
+		)
+
+		resp, err := client.Post(context.Background(), "http://example.com/charge", "application/json", bytes.NewReader([]byte(`{}`)))
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		resp.Body.Close()
+
+		if resp.StatusCode != http.StatusServiceUnavailable {
+			t.Errorf("expected 503, got %d", resp.StatusCode)
+		}
+		if got := atomic.LoadInt32(&attempts); got != 1 {
+			t.Errorf("expected 1 attempt for non-idempotent POST, got %d", got)
+		}
+	})
+
+	t.Run("does not retry POST without Idempotency-Key on network error", func(t *testing.T) {
+		var attempts int32
+		netErr := &net.OpError{Op: "read", Net: "tcp", Err: errors.New("connection reset")}
+		mock := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			atomic.AddInt32(&attempts, 1)
+			return nil, netErr
+		})
+
+		client := NewClient(
+			WithMaxRetries(3),
+			WithIdempotentOnly(),
+			WithTransport(mock),
+			WithBackoff(NewConstantBackoff(time.Millisecond)),
+		)
+
+		_, err := client.Post(context.Background(), "http://example.com/charge", "application/json", bytes.NewReader([]byte(`{}`)))
+		if !errors.Is(err, netErr) {
+			t.Fatalf("expected netErr, got %v", err)
+		}
+		if got := atomic.LoadInt32(&attempts); got != 1 {
+			t.Errorf("expected 1 attempt for non-idempotent POST on network error, got %d", got)
+		}
+	})
+
+	t.Run("retries POST with valid Idempotency-Key", func(t *testing.T) {
+		var attempts int32
+		mock := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			n := atomic.AddInt32(&attempts, 1)
+			if req.Header.Get("Idempotency-Key") != "idem-42" {
+				t.Errorf("expected Idempotency-Key preserved on attempt %d", n)
+			}
+			if n < 3 {
+				return stringResponse(http.StatusServiceUnavailable, "busy"), nil
+			}
+			return stringResponse(http.StatusOK, "charged"), nil
+		})
+
+		client := NewClient(
+			WithMaxRetries(3),
+			WithIdempotentOnly(),
+			WithTransport(mock),
+			WithBackoff(NewConstantBackoff(time.Millisecond)),
+		)
+
+		req, _ := http.NewRequest(http.MethodPost, "http://example.com/charge", bytes.NewReader([]byte(`{"amount":10}`)))
+		req.Header.Set("Idempotency-Key", "idem-42")
+
+		resp, err := client.Do(context.Background(), req)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		resp.Body.Close()
+
+		if resp.StatusCode != http.StatusOK {
+			t.Errorf("expected 200, got %d", resp.StatusCode)
+		}
+		if got := atomic.LoadInt32(&attempts); got != 3 {
+			t.Errorf("expected 3 attempts for POST with Idempotency-Key, got %d", got)
+		}
+	})
+
+	t.Run("retries RFC 9110 idempotent DELETE", func(t *testing.T) {
+		var attempts int32
+		mock := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if atomic.AddInt32(&attempts, 1) == 1 {
+				return stringResponse(http.StatusBadGateway, "bad gateway"), nil
+			}
+			return stringResponse(http.StatusNoContent, ""), nil
+		})
+
+		client := NewClient(
+			WithMaxRetries(2),
+			WithIdempotentOnly(),
+			WithTransport(mock),
+			WithBackoff(NewConstantBackoff(time.Millisecond)),
+		)
+
+		resp, err := client.Delete(context.Background(), "http://example.com/item/1")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		resp.Body.Close()
+
+		if resp.StatusCode != http.StatusNoContent {
+			t.Errorf("expected 204, got %d", resp.StatusCode)
+		}
+		if got := atomic.LoadInt32(&attempts); got != 2 {
+			t.Errorf("expected 2 attempts for DELETE, got %d", got)
+		}
+	})
+
+	t.Run("skips body buffering when retries cannot occur", func(t *testing.T) {
+		largePayload := bytes.Repeat([]byte("x"), 64)
+		mock := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			b, err := io.ReadAll(req.Body)
+			if err != nil {
+				return nil, err
+			}
+			return stringResponse(http.StatusOK, string(b)), nil
+		})
+
+		// MaxRetries == 0 skips buffering even when body > MaxBodyBytes (16).
+		cNoRetry := NewClient(
+			WithMaxRetries(0),
+			WithMaxBodyBytes(16),
+			WithTransport(mock),
+		)
+		req1, _ := http.NewRequest(http.MethodPost, "http://example.com/stream", &customReader{content: largePayload})
+		resp1, err := cNoRetry.Do(context.Background(), req1)
+		if err != nil {
+			t.Fatalf("expected MaxRetries(0) to skip body buffering, got %v", err)
+		}
+		resp1.Body.Close()
+
+		// WithIdempotentOnly() on POST without Idempotency-Key also skips buffering.
+		cIdem := NewClient(
+			WithMaxRetries(3),
+			WithIdempotentOnly(),
+			WithMaxBodyBytes(16),
+			WithTransport(mock),
+		)
+		req2, _ := http.NewRequest(http.MethodPost, "http://example.com/stream", &customReader{content: largePayload})
+		resp2, err := cIdem.Do(context.Background(), req2)
+		if err != nil {
+			t.Fatalf("expected non-idempotent POST to skip body buffering, got %v", err)
+		}
+		resp2.Body.Close()
+	})
+}
